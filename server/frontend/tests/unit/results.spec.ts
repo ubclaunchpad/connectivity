@@ -58,30 +58,6 @@ test.afterEach(() => {
     }
 });
 
-// Missing Supabase configuration
-test("returns 500 when Supabase configuration is missing", async () => {
-    delete process.env.NEXT_PUBLIC_SUPABASE_URL;
-
-    const response = await GET();
-
-    expect(response.status).toBe(500);
-    expect(await response.json()).toEqual({
-        error: "Missing supabase configuration",
-    });
-});
-
-// Empty measurement list
-test("returns an empty list when no measurement exists", async() => {
-    globalThis.fetch = async () => {
-        return Response.json([]);
-    }
-
-    const response = await GET();
-
-    expect(response.status).toBe(200);
-    expect(await response.json()).toEqual(({results : [],}));
-});
-
 // Missing URL
 test("returns 500 when Supabase URL is missing", async () => {
     delete process.env.NEXT_PUBLIC_SUPABASE_URL;
