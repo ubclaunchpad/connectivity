@@ -46,6 +46,31 @@ npx supabase storage ls ss:///test-revisions/ping/dddddddd-dddd-4ddd-8ddd-dddddd
 
 The seeded `script_sha256` and `definition_sha256` values verify the uploaded bytes. The synthetic local probe fixture uses probe ID `bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb` and token `connectivity-local-probe-token`; do not reuse these outside local development. Re-run the uploads after `npx supabase db reset` before testing downloads.
 
+### Publishing a test revision
+
+Tests are authored in [connectivity-tests](https://github.com/ubclaunchpad/connectivity-tests). A change to a test is proposed and reviewed there as a pull request. After it merges, a maintainer publishes that test directory at the exact reviewed commit:
+
+```bash
+commit=<full 40-character merged commit SHA>
+./scripts/publish-test-revision --repo ../../connectivity-tests --test-dir ping --commit "$commit"
+```
+
+The script reads `<test-dir>/run.sh` and `<test-dir>/test.json` from that commit with `git`, never from the working tree. It validates the manifest (`test_id`, `name`, and `metrics`, plus `map.default_metric` if present) and hashes both files with SHA-256. It then uploads them to `test-revisions/<test-dir>/<revision-id>/`, checks the stored bytes against the hashes, and registers the next `version_number` in `public.test_revisions`. If any step after the upload fails, it removes the uploaded files.
+
+It prints the revision ID and version as JSON, with `"created": true` for a new revision. Publishing a commit that is already published for the test uploads nothing and prints the existing revision with `"created": false`. It refuses branch names, short SHAs, and a `test_id` already published from a different directory. Publishing only makes the revision available to assign. It does not change any probe's `desired_revision_id`; an operator does that separately.
+
+By default it targets the local stack through `npx supabase status`. To target a different stack, set `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, and `SUPABASE_DB_URL` in the environment. Never commit those values.
+
+The script needs `git`, `jq`, `curl`, and `psql`.
+
+To check it end to end against the local stack, run the following from `server/` with Supabase running:
+
+```bash
+./scripts/check-publish-test-revision
+```
+
+It builds a temporary fixture copy of `connectivity-tests` from `../../connectivity-tests`, or clones the public repository if that path is missing. It then publishes a second Ping commit, compares both revisions' downloads to the committed files, repeats the publish, and confirms that commits missing `run.sh` or `test.json`, or with a manifest without `metrics`, produce no revision. It does not reset the database. It records the starting state and, when it exits, removes only what it added: revisions for its own fixture commits, their files, any seed files it uploaded, and the Ping `tests` row if it created one. It refuses to run against anything except a local `127.0.0.1` or `localhost` stack.
+
 ### Database tests
 
 Database tests use pgTAP and live in `server/supabase/tests/database/`. With the local backend running, run them from `server/`:

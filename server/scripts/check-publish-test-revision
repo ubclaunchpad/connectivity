@@ -1,0 +1,336 @@
+#!/usr/bin/env bash
+#
+# Local end-to-end check for scripts/publish-test-revision.
+#
+# Runs the ticket's local check list against the local Supabase stack:
+#   1. Publish a second Ping commit that keeps the test UUID.
+#   2. Verify the new row, and compare both revisions' downloads to the
+#      committed files (local, uncommitted edits must have no effect).
+#   3. Repeat the publish and confirm there is still one revision.
+#   4. Try commits missing run.sh, missing test.json, and with an invalid
+#      manifest, and confirm no revision or files appear.
+#
+# It does not reset the database. It records what exists first and, on exit,
+# removes only what this run added: revisions for its own fixture commits,
+# their files, any seed files it uploaded, and the Ping tests row if it
+# created it. Other data is left untouched. Local stack only.
+#
+# Usage (from server/):
+#   ./scripts/check-publish-test-revision [--tests-repo <path>]
+#
+# --tests-repo defaults to ../../connectivity-tests (from server/). If that
+# does not exist, the public repository is cloned into a temporary folder.
+#
+# Compatible with Bash 3.2 (macOS default).
+
+set -uo pipefail
+
+readonly SEED_COMMIT="abaa66e0163788fc0fe5820a13bce17feb1b14c6"
+readonly SEED_REVISION_ID="dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+readonly TEST_ID="cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+readonly BUCKET="test-revisions"
+readonly TESTS_REPO_URL="https://github.com/ubclaunchpad/connectivity-tests.git"
+
+prog=$(basename "$0")
+script_dir=$(cd "$(dirname "$0")" && pwd)
+server_dir=$(dirname "$script_dir")
+publish="$script_dir/publish-test-revision"
+
+die() { printf '%s: error: %s\n' "$prog" "$*" >&2; exit 1; }
+step() { printf '\n== %s\n' "$*"; }
+
+passed=0
+failed=0
+pass() { passed=$((passed + 1)); printf '  PASS  %s\n' "$*"; }
+fail() { failed=$((failed + 1)); printf '  FAIL  %s\n' "$*"; }
+check() {
+    # $1 = description, rest = command that must succeed
+    desc=$1; shift
+    if "$@"; then pass "$desc"; else fail "$desc"; fi
+}
+
+tests_repo=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --tests-repo) [ $# -ge 2 ] || die "--tests-repo needs a value"; tests_repo=$2; shift 2 ;;
+        -h|--help) sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        *) die "unknown argument: $1" ;;
+    esac
+done
+
+for tool in git jq curl psql cmp; do
+    command -v "$tool" >/dev/null 2>&1 || die "$tool is required but not installed"
+done
+
+# --- What this run adds, so cleanup can remove exactly that -----------------
+
+fixture_commits=""      # space-separated SHAs of commits created by this run
+seed_uploads=""         # space-separated bucket paths of seed files we uploaded
+created_test_row=0      # 1 if the Ping tests row did not exist before
+tracking=0              # 1 once the starting state has been recorded
+
+work_dir=$(mktemp -d "${TMPDIR:-/tmp}/check-publish-test-revision.XXXXXX")
+chmod 700 "$work_dir"
+
+sql_list() {
+    # Quoted SQL list from space-separated hex SHAs (validated, so safe).
+    out=""
+    for item in $1; do
+        printf '%s' "$item" | grep -Eq '^[0-9a-f]{40}$' || continue
+        out="$out${out:+,}'$item'"
+    done
+    printf '%s' "${out:-''}"
+}
+
+delete_objects() {
+    # $@ = bucket paths. Prints how many objects Storage removed.
+    [ $# -gt 0 ] || { echo 0; return; }
+    body=$(printf '%s\n' "$@" | jq -R . | jq -s -c '{prefixes: .}')
+    curl -sS --fail -X DELETE -H @"$work_dir/auth-headers" \
+        -H 'Content-Type: application/json' --data "$body" \
+        "$api_url/storage/v1/object/$BUCKET" | jq 'length' 2>/dev/null || echo 0
+}
+
+cleanup() {
+    status=$?
+    printf '\n== Cleaning up\n'
+    if [ "$tracking" -eq 1 ]; then
+        commits=$(sql_list "$fixture_commits")
+        paths=$(sql "select script_path || ' ' || definition_path
+                     from public.test_revisions
+                     where test_id = '$TEST_ID' and source_commit_sha in ($commits)" 2>/dev/null)
+        rows=$(sql "with d as (
+                        delete from public.test_revisions
+                        where test_id = '$TEST_ID' and source_commit_sha in ($commits)
+                        returning 1)
+                    select count(*) from d" 2>/dev/null) || rows="?"
+        echo "  removed $rows revision row(s) for this run's fixture commits"
+
+        # shellcheck disable=SC2086 # word splitting is intended
+        removed=$(delete_objects $paths $seed_uploads)
+        echo "  removed $removed file(s) from $BUCKET"
+
+        if [ "$created_test_row" -eq 1 ]; then
+            sql "delete from public.tests t where t.id = '$TEST_ID'
+                 and not exists (select 1 from public.test_revisions r where r.test_id = t.id)" \
+                >/dev/null 2>&1 && echo "  removed the Ping tests row this run created"
+        fi
+
+        after_revisions=$(sql "select count(*) from public.test_revisions" 2>/dev/null)
+        after_objects=$(object_count 2>/dev/null)
+        if [ "$after_revisions" = "$start_revisions" ] && [ "$after_objects" = "$start_objects" ]; then
+            echo "  database and bucket are back to their starting counts"
+        else
+            echo "  warning: counts differ from the start (revisions $start_revisions -> $after_revisions, files $start_objects -> $after_objects)"
+            [ "$status" -ne 0 ] || status=1
+        fi
+    fi
+    rm -rf "$work_dir"
+    exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+cd "$server_dir" || die "cannot cd to $server_dir"
+
+# --- Local stack ------------------------------------------------------------
+
+step "Preparing"
+status_json=$(npx --no-install supabase status -o json 2>/dev/null) \
+    || die "local Supabase is not running; run 'npx supabase start' from server/"
+api_url=$(printf '%s' "$status_json" | jq -r '.API_URL // empty')
+service_key=$(printf '%s' "$status_json" | jq -r '.SERVICE_ROLE_KEY // empty')
+db_url=$(printf '%s' "$status_json" | jq -r '.DB_URL // empty')
+[ -n "$api_url" ] && [ -n "$service_key" ] && [ -n "$db_url" ] \
+    || die "could not read API URL, service role key, and DB URL from 'npx supabase status'"
+case "$api_url" in
+    http://127.0.0.1:*|http://localhost:*) ;;
+    *) die "refusing to run against a non-local API URL: $api_url" ;;
+esac
+case "$db_url" in
+    postgresql://*@127.0.0.1:*|postgresql://*@localhost:*) ;;
+    *) die "refusing to run against a non-local database URL" ;;
+esac
+
+umask 077
+printf 'Authorization: Bearer %s\napikey: %s\n' "$service_key" "$service_key" > "$work_dir/auth-headers"
+
+sql() { psql "$db_url" -X -q -t -A -v ON_ERROR_STOP=1 -c "$1"; }
+object_count() { sql "select count(*) from storage.objects where bucket_id = '$BUCKET'"; }
+revision_count() { sql "select count(*) from public.test_revisions where source_commit_sha = '$1'"; }
+ping_revision_count() { sql "select count(*) from public.test_revisions where test_id = '$TEST_ID'"; }
+download() {
+    # $1 = bucket path, $2 = output file
+    curl -sS --fail -o "$2" -H @"$work_dir/auth-headers" "$api_url/storage/v1/object/$BUCKET/$1"
+}
+
+# --- Starting state ---------------------------------------------------------
+
+start_revisions=$(sql "select count(*) from public.test_revisions") || die "could not query the database"
+start_objects=$(object_count) || die "could not query storage objects"
+start_ping_revisions=$(ping_revision_count)
+start_max_version=$(sql "select coalesce(max(version_number), 0) from public.test_revisions where test_id = '$TEST_ID'")
+[ "$(sql "select count(*) from public.tests where id = '$TEST_ID'")" = "1" ] || created_test_row=1
+tracking=1
+echo "  starting state: $start_revisions revision(s), $start_objects file(s); Ping is at version $start_max_version"
+
+# --- Source repository and fixture -----------------------------------------
+
+[ -n "$tests_repo" ] || tests_repo="$server_dir/../../connectivity-tests"
+if [ ! -d "$tests_repo/.git" ]; then
+    echo "  $tests_repo not found; cloning $TESTS_REPO_URL"
+    tests_repo="$work_dir/connectivity-tests"
+    git clone -q "$TESTS_REPO_URL" "$tests_repo" || die "could not clone $TESTS_REPO_URL"
+fi
+git -C "$tests_repo" cat-file -e "${SEED_COMMIT}^{commit}" 2>/dev/null \
+    || die "seeded commit $SEED_COMMIT is not in $tests_repo; run 'git -C $tests_repo fetch'"
+
+# A temporary copy, so fixture commits never touch the real checkout.
+fixture="$work_dir/connectivity-tests-fixture"
+git clone -q "$tests_repo" "$fixture" || die "could not copy $tests_repo"
+git -C "$fixture" checkout -q -b fixture "$SEED_COMMIT"
+new_fixture_commit() {
+    # Commits in the fixture and prints the SHA. It runs in $(...), so each
+    # caller appends the SHA to fixture_commits for cleanup.
+    git -C "$fixture" -c user.name=fixture -c user.email=fixture@example.invalid \
+        commit -q "$@" || return 1
+    git -C "$fixture" rev-parse HEAD
+}
+
+# The seed creates version 1's row but not its files. Upload any that are
+# missing so both revisions can be compared; cleanup removes only those.
+seed_present=0
+if [ "$(sql "select count(*) from public.test_revisions where id = '$SEED_REVISION_ID'")" = "1" ]; then
+    seed_present=1
+    for pair in "run.sh text/x-shellscript" "test.json application/json"; do
+        set -- $pair
+        obj="ping/$SEED_REVISION_ID/$1"
+        if download "$obj" /dev/null 2>/dev/null; then
+            continue
+        fi
+        git -C "$fixture" show "$SEED_COMMIT:ping/$1" > "$work_dir/seed-$1"
+        curl -sS --fail -o /dev/null -X POST -H @"$work_dir/auth-headers" \
+            -H "Content-Type: $2" -H 'x-upsert: false' --data-binary @"$work_dir/seed-$1" \
+            "$api_url/storage/v1/object/$BUCKET/$obj" \
+            || die "could not upload the seeded $1"
+        seed_uploads="$seed_uploads $obj"
+        echo "  uploaded seeded $obj"
+    done
+else
+    echo "  seeded revision $SEED_REVISION_ID is not present; only the new revision is compared"
+fi
+
+# --- 1. Publish a second Ping commit ----------------------------------------
+
+step "1. Publish a new Ping commit that keeps the test UUID"
+printf '\n# fixture change\n' >> "$fixture/ping/run.sh"
+commit2=$(new_fixture_commit -am "Fixture: change ping") || die "could not create fixture commit"
+fixture_commits="$fixture_commits $commit2"
+echo "  fixture commit $commit2"
+
+# An uncommitted edit that must not be published.
+printf '\n# UNCOMMITTED EDIT\n' >> "$fixture/ping/run.sh"
+
+"$publish" --repo "$fixture" --test-dir ping --commit "$commit2" \
+    > "$work_dir/publish1.json" 2> "$work_dir/publish1.log"
+rc=$?
+check "publish exits 0" [ "$rc" -eq 0 ]
+[ "$rc" -eq 0 ] || sed 's/^/        /' "$work_dir/publish1.log"
+
+expected_version=$((start_max_version + 1))
+out_id=$(jq -r '.revision_id // empty' "$work_dir/publish1.json" 2>/dev/null)
+out_version=$(jq -r '.version_number // empty' "$work_dir/publish1.json" 2>/dev/null)
+out_created=$(jq -r '.created | tostring' "$work_dir/publish1.json" 2>/dev/null)
+check "prints a revision ID" [ -n "$out_id" ]
+check "prints version $expected_version" [ "$out_version" = "$expected_version" ]
+check "reports created: true" [ "$out_created" = "true" ]
+
+# --- 2. Verify the row and the downloads ------------------------------------
+
+step "2. Verify the new row and compare downloads to the committed files"
+row=$(sql "select test_id || ' ' || version_number || ' ' || source_commit_sha
+           from public.test_revisions where id = '${out_id:-00000000-0000-0000-0000-000000000000}'")
+check "row exists with Ping's test_id, version $expected_version, and the commit" \
+    [ "$row" = "$TEST_ID $expected_version $commit2" ]
+check "Ping gained exactly 1 revision" \
+    [ "$(ping_revision_count)" = "$((start_ping_revisions + 1))" ]
+
+compare_ids="'${out_id:-00000000-0000-0000-0000-000000000000}'"
+[ "$seed_present" -eq 1 ] && compare_ids="'$SEED_REVISION_ID',$compare_ids"
+sql "select source_commit_sha || ' ' || script_path || ' ' || definition_path
+     from public.test_revisions where id in ($compare_ids) order by version_number" \
+    > "$work_dir/rows"
+while read -r sha script_obj def_obj; do
+    for pair in "$script_obj run.sh" "$def_obj test.json"; do
+        set -- $pair
+        git -C "$fixture" show "$sha:ping/$2" > "$work_dir/committed"
+        if download "$1" "$work_dir/downloaded" 2>/dev/null \
+            && cmp -s "$work_dir/committed" "$work_dir/downloaded"; then
+            pass "download matches commit ${sha:0:7}: $1"
+        else
+            fail "download matches commit ${sha:0:7}: $1"
+        fi
+    done
+done < "$work_dir/rows"
+
+if download "ping/$out_id/run.sh" "$work_dir/downloaded" 2>/dev/null \
+    && ! grep -q 'UNCOMMITTED EDIT' "$work_dir/downloaded"; then
+    pass "uncommitted edit in the checkout was not published"
+else
+    fail "uncommitted edit in the checkout was not published"
+fi
+git -C "$fixture" checkout -q -- .
+
+# --- 3. Repeat --------------------------------------------------------------
+
+step "3. Repeat the publish"
+objects_before=$(object_count)
+"$publish" --repo "$fixture" --test-dir ping --commit "$commit2" \
+    > "$work_dir/publish2.json" 2> "$work_dir/publish2.log"
+check "repeat exits 0" [ $? -eq 0 ]
+check "reports the same revision ID" \
+    [ "$(jq -r '.revision_id // empty' "$work_dir/publish2.json" 2>/dev/null)" = "$out_id" ]
+check "reports created: false" \
+    [ "$(jq -r '.created | tostring' "$work_dir/publish2.json" 2>/dev/null)" = "false" ]
+check "still exactly 1 revision for the commit" [ "$(revision_count "$commit2")" = "1" ]
+check "no new files uploaded" [ "$(object_count)" = "$objects_before" ]
+
+# --- 4. Incomplete or invalid commits ----------------------------------------
+
+expect_rejected() {
+    # $1 = description, $2 = commit
+    "$publish" --repo "$fixture" --test-dir ping --commit "$2" \
+        > /dev/null 2> "$work_dir/rejected.log"
+    rc=$?
+    check "$1: publish fails" [ "$rc" -ne 0 ]
+    [ "$rc" -ne 0 ] && sed -n '1p' "$work_dir/rejected.log" | sed 's/^/        /'
+    check "$1: no revision registered" [ "$(revision_count "$2")" = "0" ]
+    check "$1: no files uploaded" [ "$(object_count)" = "$objects_before" ]
+}
+
+step "4. Commits that must not produce an assignable revision"
+
+git -C "$fixture" checkout -q "$commit2"
+git -C "$fixture" rm -q ping/run.sh
+commit_no_script=$(new_fixture_commit -m "Fixture: drop run.sh") || die "could not create fixture commit"
+fixture_commits="$fixture_commits $commit_no_script"
+expect_rejected "missing run.sh" "$commit_no_script"
+
+git -C "$fixture" checkout -q "$commit2"
+git -C "$fixture" rm -q ping/test.json
+commit_no_manifest=$(new_fixture_commit -m "Fixture: drop test.json") || die "could not create fixture commit"
+fixture_commits="$fixture_commits $commit_no_manifest"
+expect_rejected "missing test.json" "$commit_no_manifest"
+
+git -C "$fixture" checkout -q "$commit2"
+jq 'del(.metrics)' "$fixture/ping/test.json" > "$work_dir/no-metrics.json"
+cp "$work_dir/no-metrics.json" "$fixture/ping/test.json"
+commit_bad_manifest=$(new_fixture_commit -am "Fixture: manifest without metrics") || die "could not create fixture commit"
+fixture_commits="$fixture_commits $commit_bad_manifest"
+expect_rejected "manifest without metrics" "$commit_bad_manifest"
+
+# --- Summary ----------------------------------------------------------------
+
+printf '\n== %d passed, %d failed\n' "$passed" "$failed"
+[ "$failed" -eq 0 ]

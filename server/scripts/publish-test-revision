@@ -1,0 +1,423 @@
+#!/usr/bin/env bash
+#
+# Publish one test revision from a connectivity-tests checkout.
+#
+# Reads <test-dir>/run.sh and <test-dir>/test.json from an exact commit (never
+# from the working tree), validates the manifest, uploads both files to the
+# private test-revisions bucket, verifies the stored bytes, and then registers
+# the revision in public.test_revisions.
+#
+# Usage:
+#   ./scripts/publish-test-revision --repo <path> --test-dir <name> --commit <rev>
+#
+# By default, connection details come from `npx supabase status` for the local
+# stack. To target another stack, set all three of:
+#   SUPABASE_URL                API base URL, e.g. http://127.0.0.1:54421
+#   SUPABASE_SERVICE_ROLE_KEY   service role key (used for Storage)
+#   SUPABASE_DB_URL             Postgres connection URL
+#
+# Compatible with Bash 3.2 (macOS default).
+
+set -euo pipefail
+
+readonly BUCKET="test-revisions"
+readonly SCRIPT_NAME="run.sh"
+readonly DEFINITION_NAME="test.json"
+
+prog=$(basename "$0")
+script_dir=$(cd "$(dirname "$0")" && pwd)
+server_dir=$(dirname "$script_dir")
+
+die() {
+    printf '%s: error: %s\n' "$prog" "$*" >&2
+    exit 1
+}
+
+log() {
+    printf '%s: %s\n' "$prog" "$*" >&2
+}
+
+usage() {
+    cat >&2 <<EOF
+Usage: $prog --repo <path> --test-dir <name> --commit <rev>
+
+  --repo      Path to a connectivity-tests git checkout.
+  --test-dir  Test directory name in that repository, e.g. ping.
+  --commit    Full 40-character SHA of the reviewed, merged commit. Files
+              are read from this commit, not from the working tree.
+
+Publishing makes the revision available to assign. It does not change any
+probe's current assignment.
+EOF
+}
+
+# --- Arguments ---------------------------------------------------------------
+
+repo=""
+test_dir=""
+commit=""
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --repo) [ $# -ge 2 ] || die "--repo needs a value"; repo=$2; shift 2 ;;
+        --test-dir) [ $# -ge 2 ] || die "--test-dir needs a value"; test_dir=$2; shift 2 ;;
+        --commit) [ $# -ge 2 ] || die "--commit needs a value"; commit=$2; shift 2 ;;
+        -h|--help) usage; exit 0 ;;
+        *) usage; die "unknown argument: $1" ;;
+    esac
+done
+
+if [ -z "$repo" ] || [ -z "$test_dir" ] || [ -z "$commit" ]; then
+    usage
+    die "--repo, --test-dir, and --commit are all required"
+fi
+
+# Accept "ping/" as "ping", but the test directory must be a single, plain
+# path segment so it is safe as a bucket prefix.
+test_dir=${test_dir%/}
+case "$test_dir" in
+    ""|.|..|*/*) die "--test-dir must be a single directory name, got '$test_dir'" ;;
+esac
+printf '%s' "$test_dir" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._-]*$' \
+    || die "--test-dir may contain only letters, digits, '.', '_' and '-', got '$test_dir'"
+
+for tool in git jq curl psql; do
+    command -v "$tool" >/dev/null 2>&1 || die "$tool is required but not installed"
+done
+
+if command -v sha256sum >/dev/null 2>&1; then
+    sha256_file() { sha256sum "$1" | awk '{print $1}'; }
+elif command -v shasum >/dev/null 2>&1; then
+    sha256_file() { shasum -a 256 "$1" | awk '{print $1}'; }
+else
+    die "sha256sum or shasum is required but not installed"
+fi
+
+# --- Temporary workspace and cleanup ----------------------------------------
+
+work_dir=$(mktemp -d "${TMPDIR:-/tmp}/publish-test-revision.XXXXXX")
+chmod 700 "$work_dir"
+
+uploaded_paths=""   # newline-separated bucket paths uploaded by this run
+registered=0
+
+# DELETES TEMPORARY FOLDER WHERE THEY ARE STORED AND REMOVES UNREGISTERED OBJECTS
+cleanup() {
+    status=$?
+    if [ "$registered" -ne 1 ] && [ -n "$uploaded_paths" ]; then
+        log "removing uploaded objects because the revision was not registered"
+        prefixes=$(printf '%s\n' "$uploaded_paths" | jq -R . | jq -s -c '{prefixes: .}')
+        expected=$(printf '%s\n' "$uploaded_paths" | wc -l | tr -d ' ')
+        # Storage answers 200 with the objects it removed, so count them.
+        deleted=$(curl -sS --fail -X DELETE \
+            -H @"$work_dir/auth-headers" \
+            -H 'Content-Type: application/json' \
+            --data "$prefixes" \
+            "$api_url/storage/v1/object/$BUCKET" | jq 'length' 2>/dev/null) || deleted=0
+        if [ "$deleted" != "$expected" ]; then
+            log "warning: could not remove uploaded objects:"
+            printf '%s\n' "$uploaded_paths" | sed 's/^/  /' >&2
+        fi
+    fi
+    rm -rf "$work_dir"
+    exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# --- Resolve the commit and read files from it ------------------------------
+
+git -C "$repo" rev-parse --git-dir >/dev/null 2>&1 \
+    || die "--repo is not a git repository: $repo"
+
+# Publish only the exact reviewed commit: refuse branch names, tags, and
+# abbreviated SHAs, which can move or become ambiguous.
+printf '%s' "$commit" | grep -Eq '^[0-9a-f]{40}$' \
+    || die "--commit must be a full 40-character lowercase commit SHA, got '$commit'"
+commit_sha=$(git -C "$repo" rev-parse --verify --quiet "${commit}^{commit}") \
+    || die "commit $commit not found in $repo (fetch it first?)"
+
+read_blob() {
+    # $1 = file name inside the test directory, $2 = output path
+    spec="$commit_sha:$test_dir/$1"
+    obj_type=$(git -C "$repo" cat-file -t "$spec" 2>/dev/null) \
+        || die "$test_dir/$1 does not exist at commit $commit_sha"
+    [ "$obj_type" = "blob" ] || die "$test_dir/$1 at commit $commit_sha is a $obj_type, not a file"
+    git -C "$repo" cat-file blob "$spec" > "$2"
+}
+
+script_file="$work_dir/$SCRIPT_NAME"
+definition_file="$work_dir/$DEFINITION_NAME"
+read_blob "$SCRIPT_NAME" "$script_file"
+read_blob "$DEFINITION_NAME" "$definition_file"
+
+[ -s "$script_file" ] || die "$test_dir/$SCRIPT_NAME is empty at commit $commit_sha"
+
+# --- Validate the manifest --------------------------------------------------
+
+jq -e . "$definition_file" >/dev/null 2>&1 \
+    || die "$test_dir/$DEFINITION_NAME is not valid JSON at commit $commit_sha"
+
+# Emits one line per problem; no output means the manifest is valid.
+manifest_errors=$(jq -r '
+    def nonblank: type == "string" and test("\\S");
+    if type != "object" then
+        "manifest must be a JSON object"
+    else
+        (if (.test_id | type) != "string" then
+            "test_id must be a string"
+         elif (.test_id | test("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$") | not) then
+            "test_id must be a lowercase UUID, got \(.test_id | tojson)"
+         else empty end),
+        (if (.name | nonblank | not) then "name must be a non-blank string" else empty end),
+        (if (.metrics | type) != "object" then
+            "metrics must be an object of metric definitions"
+         elif (.metrics | length) == 0 then
+            "metrics must define at least one metric"
+         else
+            .metrics | to_entries[] | .key as $k | .value as $m |
+            if ($k | test("\\S") | not) then
+                "metrics has a blank key"
+            elif ($m | type) != "object" then
+                "metrics.\($k) must be an object"
+            else
+                (if ($m.label | nonblank | not) then "metrics.\($k).label must be a non-blank string" else empty end),
+                (if ($m.type | nonblank | not) then "metrics.\($k).type must be a non-blank string" else empty end),
+                (if ($m.unit | type) != "string" then "metrics.\($k).unit must be a string" else empty end),
+                (if ($m.nullable | type) != "boolean" then "metrics.\($k).nullable must be true or false" else empty end)
+            end
+         end),
+        (if has("map") then
+            if (.map | type) != "object" then
+                "map must be an object"
+            elif (.map | has("default_metric")) then
+                if (.map.default_metric | type) != "string" then
+                    "map.default_metric must be a string"
+                elif (.map.default_metric as $d | (.metrics | type) == "object" and (.metrics | has($d) | not)) then
+                    "map.default_metric \(.map.default_metric | tojson) is not a key in metrics"
+                else empty end
+            else empty end
+         else empty end)
+    end
+' "$definition_file")
+
+if [ -n "$manifest_errors" ]; then
+    printf '%s: error: invalid %s/%s at commit %s:\n' "$prog" "$test_dir" "$DEFINITION_NAME" "$commit_sha" >&2
+    printf '%s\n' "$manifest_errors" | sed 's/^/  - /' >&2
+    exit 1
+fi
+
+test_id=$(jq -r .test_id "$definition_file")
+test_name=$(jq -r .name "$definition_file")
+definition_json=$(jq -c . "$definition_file")
+
+# --- Hash -------------------------------------------------------------------
+
+script_sha256=$(sha256_file "$script_file")
+definition_sha256=$(sha256_file "$definition_file")
+
+revision_id=$(uuidgen | tr '[:upper:]' '[:lower:]')
+script_path="$test_dir/$revision_id/$SCRIPT_NAME"
+definition_path="$test_dir/$revision_id/$DEFINITION_NAME"
+
+# --- Connection details -----------------------------------------------------
+
+api_url=${SUPABASE_URL:-}
+service_key=${SUPABASE_SERVICE_ROLE_KEY:-}
+db_url=${SUPABASE_DB_URL:-}
+
+if [ -z "$api_url" ] && [ -z "$service_key" ] && [ -z "$db_url" ]; then
+    status_json=$(cd "$server_dir" && npx --no-install supabase status -o json 2>/dev/null) \
+        || die "could not read local Supabase status; run 'npx supabase start' from server/"
+    api_url=$(printf '%s' "$status_json" | jq -r '.API_URL // empty')
+    service_key=$(printf '%s' "$status_json" | jq -r '.SERVICE_ROLE_KEY // empty')
+    db_url=$(printf '%s' "$status_json" | jq -r '.DB_URL // empty')
+elif [ -z "$api_url" ] || [ -z "$service_key" ] || [ -z "$db_url" ]; then
+    die "set all of SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, and SUPABASE_DB_URL, or none of them"
+fi
+
+[ -n "$api_url" ] && [ -n "$service_key" ] && [ -n "$db_url" ] \
+    || die "could not determine Supabase API URL, service role key, and database URL"
+api_url=${api_url%/}
+
+# Keep the key off the command line (and out of `ps`).
+umask 077
+printf 'Authorization: Bearer %s\napikey: %s\n' "$service_key" "$service_key" > "$work_dir/auth-headers"
+
+run_sql() {
+    # SQL on stdin; psql variables are passed as -v name=value and referenced
+    # as :'name', so psql quotes every value.
+    psql "$db_url" -X -q -t -A -v ON_ERROR_STOP=1 "$@"
+}
+
+# --- Pre-flight checks before touching Storage ------------------------------
+
+preflight=$(run_sql -v test_id="$test_id" -v commit_sha="$commit_sha" <<'SQL'
+set role service_role;
+select coalesce((
+    select 'published:' || version_number
+    from public.test_revisions
+    where test_id = :'test_id'::uuid and source_commit_sha = :'commit_sha'
+), '') || '|' || coalesce((
+    select string_agg(distinct split_part(script_path, '/', 1), ',')
+    from public.test_revisions
+    where test_id = :'test_id'::uuid
+), '') || '|' || coalesce((
+    select name from public.tests where id = :'test_id'::uuid
+), '');
+SQL
+) || die "could not query the database"
+
+already_published=${preflight%%|*}
+rest=${preflight#*|}
+existing_dirs=${rest%%|*}
+existing_name=${rest#*|}
+
+if [ -n "$existing_dirs" ] && [ "$existing_dirs" != "$test_dir" ]; then
+    die "test_id $test_id is already published from directory '$existing_dirs', not '$test_dir'; a different test needs a new test_id"
+fi
+
+# Prints the registered revision for this test and commit as JSON, or nothing.
+existing_revision_json() {
+    run_sql -v test_id="$test_id" -v commit_sha="$commit_sha" <<'SQL'
+set role service_role;
+select json_build_object(
+    'revision_id', id,
+    'test_id', test_id,
+    'version_number', version_number,
+    'source_commit_sha', source_commit_sha,
+    'script_path', script_path,
+    'definition_path', definition_path,
+    'script_sha256', script_sha256,
+    'definition_sha256', definition_sha256,
+    'created', false
+)
+from public.test_revisions
+where test_id = :'test_id'::uuid and source_commit_sha = :'commit_sha';
+SQL
+}
+
+report_existing() {
+    existing=$(existing_revision_json) || die "could not query the database"
+    [ -n "$existing" ] || die "expected a registered revision for commit $commit_sha, found none"
+    log "commit $commit_sha is already published for $test_dir as version $(printf '%s' "$existing" | jq -r .version_number) (revision $(printf '%s' "$existing" | jq -r .revision_id)); nothing to do"
+    printf '%s\n' "$existing" | jq .
+}
+
+if [ -n "$already_published" ]; then
+    report_existing
+    exit 0
+fi
+
+if [ -n "$existing_name" ] && [ "$existing_name" != "$test_name" ]; then
+    log "note: manifest name '$test_name' differs from registered test name '$existing_name'; the tests row is left unchanged"
+fi
+
+# --- Upload -----------------------------------------------------------------
+
+upload() {
+    # $1 = local file, $2 = bucket path, $3 = content type, $4 = expected sha256
+    response="$work_dir/upload-response"
+    http_code=$(curl -sS -o "$response" -w '%{http_code}' -X POST \
+        -H @"$work_dir/auth-headers" \
+        -H "Content-Type: $3" \
+        -H 'x-upsert: false' \
+        --data-binary @"$1" \
+        "$api_url/storage/v1/object/$BUCKET/$2") \
+        || die "upload of $2 failed: could not reach $api_url"
+    if [ "$http_code" != "200" ]; then
+        die "upload of $2 failed with HTTP $http_code: $(cat "$response")"
+    fi
+    if [ -n "$uploaded_paths" ]; then
+        uploaded_paths="$uploaded_paths
+$2"
+    else
+        uploaded_paths=$2
+    fi
+
+    downloaded="$work_dir/downloaded"
+    curl -sS --fail -o "$downloaded" -H @"$work_dir/auth-headers" \
+        "$api_url/storage/v1/object/$BUCKET/$2" \
+        || die "could not download $2 to verify the upload"
+    actual=$(sha256_file "$downloaded")
+    [ "$actual" = "$4" ] || die "stored $2 has sha256 $actual, expected $4"
+}
+
+log "uploading $script_path"
+upload "$script_file" "$script_path" "text/x-shellscript" "$script_sha256"
+log "uploading $definition_path"
+upload "$definition_file" "$definition_path" "application/json" "$definition_sha256"
+
+# --- Register ---------------------------------------------------------------
+
+version_number=$(run_sql \
+    -v revision_id="$revision_id" \
+    -v test_id="$test_id" \
+    -v test_name="$test_name" \
+    -v commit_sha="$commit_sha" \
+    -v script_path="$script_path" \
+    -v definition_path="$definition_path" \
+    -v script_sha256="$script_sha256" \
+    -v definition_sha256="$definition_sha256" \
+    -v definition="$definition_json" <<'SQL'
+begin;
+set local role service_role;
+-- Serialize publishes of the same test so version numbers stay contiguous.
+select pg_advisory_xact_lock(hashtextextended('test_revisions:' || :'test_id', 0)) \g /dev/null
+insert into public.tests (id, name)
+values (:'test_id'::uuid, :'test_name')
+on conflict (id) do nothing;
+insert into public.test_revisions (
+    id,
+    test_id,
+    version_number,
+    source_commit_sha,
+    script_path,
+    definition_path,
+    script_sha256,
+    definition_sha256,
+    definition
+)
+select
+    :'revision_id'::uuid,
+    :'test_id'::uuid,
+    coalesce(max(version_number), 0) + 1,
+    :'commit_sha',
+    :'script_path',
+    :'definition_path',
+    :'script_sha256',
+    :'definition_sha256',
+    :'definition'::jsonb
+from public.test_revisions
+where test_id = :'test_id'::uuid
+-- Another publish of the same commit may have committed while this one was
+-- uploading; then insert nothing and report that revision instead.
+on conflict on constraint test_revisions_test_commit_unique do nothing
+returning version_number;
+commit;
+SQL
+) || die "could not register the revision in the database"
+
+version_number=$(printf '%s' "$version_number" | tr -d '[:space:]')
+
+if [ -z "$version_number" ]; then
+    # Leave registered=0 so cleanup removes this run's now-unused uploads.
+    report_existing
+    exit 0
+fi
+
+registered=1
+
+log "published $test_dir version $version_number (revision $revision_id)"
+jq -n \
+    --arg revision_id "$revision_id" \
+    --arg test_id "$test_id" \
+    --argjson version_number "$version_number" \
+    --arg source_commit_sha "$commit_sha" \
+    --arg script_path "$script_path" \
+    --arg definition_path "$definition_path" \
+    --arg script_sha256 "$script_sha256" \
+    --arg definition_sha256 "$definition_sha256" \
+    --argjson created true \
+    '$ARGS.named'
