@@ -1,11 +1,8 @@
-import { assignmentData } from "@/server/assignments/data";
 import {
   AssignmentNotFoundError,
-  createAssignmentService,
   InvalidAssignmentInputError,
+  setProbeAssignment,
 } from "@/server/assignments/service";
-
-const assignments = createAssignmentService(assignmentData);
 
 /**
  * PUT /api/probes/:probeId/assignment
@@ -32,10 +29,7 @@ export async function PUT(
   const { probeId } = await context.params;
   try {
     const testRevisionId = await parseAssignmentRequest(request);
-    const assignment = await assignments.setProbeAssignment(
-      probeId,
-      testRevisionId,
-    );
+    const assignment = await setProbeAssignment(probeId, testRevisionId);
     return Response.json({
       assignment: assignment
         ? { test_revision_id: assignment.testRevisionId }

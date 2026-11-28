@@ -1,7 +1,4 @@
-import { assignmentData } from "@/server/assignments/data";
-import { createAssignmentService } from "@/server/assignments/service";
-
-const assignments = createAssignmentService(assignmentData);
+import { listTestRevisions } from "@/server/assignments/service";
 
 /**
  * GET /api/test-revisions
@@ -20,7 +17,7 @@ export async function GET() {
 
   try {
     return Response.json({
-      test_revisions: await assignments.listTestRevisions(),
+      test_revisions: await listTestRevisions(),
     });
   } catch (error) {
     console.error("Unable to list test revisions", error);

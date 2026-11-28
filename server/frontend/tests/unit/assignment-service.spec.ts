@@ -2,51 +2,46 @@ import { expect, test } from "@playwright/test";
 
 import {
   AssignmentNotFoundError,
-  createAssignmentService,
   InvalidAssignmentInputError,
+  setProbeAssignment,
 } from "../../server/assignments/service";
 import type {
-  AssignmentData,
+  SaveAssignmentInput,
   SaveAssignmentResult,
+  SaveProbeAssignment,
 } from "../../server/assignments/types";
 
 const probeId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
 const revisionId = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
 
-function fakeData(saveResult: SaveAssignmentResult) {
-  const saves: Parameters<AssignmentData["saveProbeAssignment"]>[0][] = [];
-  const data: AssignmentData = {
-    listProbes: async () => [],
-    listTestRevisions: async () => [],
-    saveProbeAssignment: async (input) => {
-      saves.push(input);
-      return saveResult;
-    },
+function fakeSave(saveResult: SaveAssignmentResult) {
+  const saves: SaveAssignmentInput[] = [];
+  const save: SaveProbeAssignment = async (input) => {
+    saves.push(input);
+    return saveResult;
   };
-  return { data, saves };
+  return { save, saves };
 }
 
 test("sets the 300-second interval and clears both assignment fields", async () => {
-  const assigned = fakeData({
+  const assigned = fakeSave({
     kind: "saved",
     assignment: { testRevisionId: revisionId },
   });
-  const assignedService = createAssignmentService(assigned.data);
-  expect(await assignedService.setProbeAssignment(probeId, revisionId)).toEqual({
-    testRevisionId: revisionId,
-  });
+  expect(
+    await setProbeAssignment(probeId, revisionId, assigned.save),
+  ).toEqual({ testRevisionId: revisionId });
   expect(assigned.saves[0]).toEqual({
     probeId,
     testRevisionId: revisionId,
     intervalSeconds: 300,
   });
 
-  const cleared = fakeData({
+  const cleared = fakeSave({
     kind: "saved",
     assignment: { testRevisionId: null },
   });
-  const clearedService = createAssignmentService(cleared.data);
-  expect(await clearedService.setProbeAssignment(probeId, null)).toBeNull();
+  expect(await setProbeAssignment(probeId, null, cleared.save)).toBeNull();
   expect(cleared.saves[0]).toEqual({
     probeId,
     testRevisionId: null,
@@ -55,14 +50,13 @@ test("sets the 300-second interval and clears both assignment fields", async () 
 });
 
 test("rejects invalid IDs before accessing data", async () => {
-  const fake = fakeData({ kind: "probe_not_found" });
-  const service = createAssignmentService(fake.data);
+  const fake = fakeSave({ kind: "probe_not_found" });
 
-  await expect(service.setProbeAssignment("invalid", null)).rejects.toBeInstanceOf(
-    InvalidAssignmentInputError,
-  );
   await expect(
-    service.setProbeAssignment(probeId, "invalid"),
+    setProbeAssignment("invalid", null, fake.save),
+  ).rejects.toBeInstanceOf(InvalidAssignmentInputError);
+  await expect(
+    setProbeAssignment(probeId, "invalid", fake.save),
   ).rejects.toBeInstanceOf(InvalidAssignmentInputError);
   expect(fake.saves).toHaveLength(0);
 });
@@ -72,10 +66,9 @@ test("reports unknown probes and revisions", async () => {
     { kind: "probe_not_found" },
     { kind: "revision_not_found" },
   ] satisfies SaveAssignmentResult[]) {
-    const fake = fakeData(result);
-    const service = createAssignmentService(fake.data);
+    const fake = fakeSave(result);
     await expect(
-      service.setProbeAssignment(probeId, revisionId),
+      setProbeAssignment(probeId, revisionId, fake.save),
     ).rejects.toBeInstanceOf(AssignmentNotFoundError);
   }
 });

@@ -26,12 +26,12 @@ export type SaveAssignmentResult =
   | { kind: "probe_not_found" }
   | { kind: "revision_not_found" };
 
-export type AssignmentData = {
-  listProbes(): Promise<Probe[]>;
-  listTestRevisions(): Promise<TestRevision[]>;
-  saveProbeAssignment(input: {
-    probeId: string;
-    testRevisionId: string | null;
-    intervalSeconds: number | null;
-  }): Promise<SaveAssignmentResult>;
+export type SaveAssignmentInput = {
+  probeId: string;
+  testRevisionId: string | null;
+  intervalSeconds: number | null;
 };
+
+export type SaveProbeAssignment = (
+  input: SaveAssignmentInput,
+) => Promise<SaveAssignmentResult>;
