@@ -83,6 +83,14 @@ Run browser-free unit tests without installing Chromium or starting a server:
 npm run test:unit
 ```
 
+Run the assignment API integration test against the seeded local Supabase
+stack after `npx supabase start`, `npx supabase db reset`, and configuring the
+frontend environment from `npx supabase status`:
+
+```bash
+npm run test:api
+```
+
 Run the browser-based end-to-end tests after installing Chromium and building the app:
 
 ```bash
