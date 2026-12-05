@@ -10,9 +10,11 @@
     "build": "next build",
     "start": "next start",
     "test": "playwright test",
+    "test:api": "playwright test --config=playwright.api.config.ts",
     "test:unit": "playwright test --config=playwright.unit.config.ts"
   },
   "dependencies": {
+    "@supabase/supabase-js": "2.119.2",
     "next": "^16.0.0",
     "react": "^19.2.0",
     "react-dom": "^19.2.0"
