@@ -3,7 +3,7 @@ import {
   fetchTestRevisions,
   saveProbeAssignment,
 } from "./data";
-import type { SavedAssignment, SaveProbeAssignment } from "./types";
+import type { SavedAssignment } from "./types";
 
 const assignmentIntervalSeconds = 300;
 const uuidPattern =
@@ -23,7 +23,6 @@ export function listTestRevisions() {
 export async function setProbeAssignment(
   probeId: string,
   testRevisionId: string | null,
-  saveAssignment: SaveProbeAssignment = saveProbeAssignment,
 ): Promise<SavedAssignment | null> {
   if (!uuidPattern.test(probeId)) {
     throw new InvalidAssignmentInputError("Invalid probe ID");
@@ -32,7 +31,7 @@ export async function setProbeAssignment(
     throw new InvalidAssignmentInputError("Invalid test revision ID");
   }
 
-  const result = await saveAssignment({
+  const result = await saveProbeAssignment({
     probeId,
     testRevisionId,
     intervalSeconds: testRevisionId === null ? null : assignmentIntervalSeconds,
