@@ -77,13 +77,15 @@ jobs:
         with:
           node-version-file: .nvmrc
           cache: npm
-          cache-dependency-path: server/package-lock.json
+          cache-dependency-path: |
+            server/package-lock.json
+            server/frontend/package-lock.json
 
       - name: Install dependencies
         run: npm ci
 
-      - name: Start local database
-        run: npx supabase db start
+      - name: Start local Supabase
+        run: npx supabase start
 
       - name: Reset local database
         run: npx supabase db reset
@@ -93,6 +95,24 @@ jobs:
 
       - name: Test database
         run: npx supabase test db
+
+      - name: Install frontend dependencies
+        working-directory: server/frontend
+        run: npm ci
+
+      - name: Test assignment API against seeded Supabase
+        working-directory: server
+        run: |
+          eval "$(npx supabase status -o env)"
+
+          export NEXT_PUBLIC_SUPABASE_URL="$API_URL"
+          export SUPABASE_SECRET_KEY="$SECRET_KEY"
+
+          npm --prefix frontend run test:api
+
+      - name: Stop local Supabase
+        if: always()
+        run: npx supabase stop
 
   probe:
     name: Probe
