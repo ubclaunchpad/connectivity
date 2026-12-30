@@ -143,12 +143,28 @@ If the frontend needs Supabase locally, copy `.env.example` to `.env.local` in `
 - `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` — the local publishable (anon) key.
 - `SUPABASE_SECRET_KEY` — the local secret key used only by Next.js route handlers.
 
-The local assignment API is available from the Next.js development server at
-`GET /api/probes`, `GET /api/test-revisions`, and
+The local APIs are available from the Next.js development server. The
+assignment API provides `GET /api/probes`, `GET /api/test-revisions`, and
 `PUT /api/probes/<probe-id>/assignment`. The PUT body is
 `{"test_revision_id":"<revision UUID>"}` to assign a revision or
-`{"test_revision_id":null}` to clear it. These routes return 404 outside
-development until dashboard authentication and authorization are implemented.
+`{"test_revision_id":null}` to clear it. These assignment routes return 404
+outside development until dashboard authentication and authorization are
+implemented.
+
+`GET /api/results` returns up to 100 recent measurements, newest received first
+with ties broken by measurement ID descending. Each result has probe name, test
+name, revision, run time, status, and metrics with labels and units. Metrics
+without a matching metric definition are skipped, null metric values are
+preserved, and an empty list is returned when no results are available.
+
+Run the built app on loopback from `server/frontend`:
+
+```bash
+npm run build
+npm start -- --hostname 127.0.0.1
+```
+
+Then request `http://127.0.0.1:3000/api/results`.
 
 ## Playwright
 
@@ -179,10 +195,3 @@ npm run build
 npx playwright install chromium
 npm test
 ```
-
-## Local API
-
-### Recent Measurements
-
-`GET /api/results` returns up to 100 recent measurements, newest received first, with probe name, test name, revision, run time, status, and metrics with labels and units.
-Null metric values are preserved and an empty list is returned when no results are available.

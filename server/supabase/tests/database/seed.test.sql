@@ -1,7 +1,7 @@
 -- Verify the synthetic local seed fixture.
 begin;
 
-select plan(4);
+select plan(5);
 
 select ok(
     exists (
@@ -116,6 +116,29 @@ select is(
         "location": null
     }'::jsonb,
     'completed measurement shape matches fixture'
+);
+
+select is(
+    (
+        select jsonb_build_object(
+            'status', m.status,
+            'result_code', m.result_code,
+            'result_data', m.result_data
+        )
+        from public.measurements m
+        where m.id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaab'
+            and m.probe_id = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
+            and m.test_revision_id = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd'
+    ),
+    '{
+        "status": "completed",
+        "result_code": 0,
+        "result_data": {
+            "rtt_avg_ms": null,
+            "packet_loss_pct": 100
+        }
+    }'::jsonb,
+    'seeded completed measurement preserves a null latency value'
 );
 
 select * from finish();
