@@ -100,3 +100,28 @@ values (
     '{"rtt_avg_ms":18.4,"packet_loss_pct":0}'::jsonb,
     null
 );
+
+insert into public.measurements (
+    id,
+    schema_version,
+    probe_id,
+    test_revision_id,
+    started_at,
+    finished_at,
+    status,
+    result_code,
+    result_data,
+    location
+)
+values (
+    'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaab',
+    1,
+    'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+    'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
+    '2026-11-14T00:01:00Z'::timestamptz,
+    '2026-11-14T00:01:05Z'::timestamptz,
+    'completed',
+    0,
+    '{"rtt_avg_ms":null,"packet_loss_pct":100}'::jsonb,
+    null
+);
