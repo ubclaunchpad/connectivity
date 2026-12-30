@@ -14,6 +14,7 @@ import type { Measurement } from "./types.ts";
 const PROBE_ID = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
 const OTHER_PROBE_ID = "99999999-9999-4999-8999-999999999999";
 const REVISION_ID = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+const NON_PING_REVISION_ID = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
 const RUN_ID = "11111111-1111-4111-8111-111111111111";
 
 const TOKENS: Record<string, string> = {
@@ -27,6 +28,12 @@ const DEFINITIONS: Record<string, unknown> = {
     metrics: {
       rtt_avg_ms: { type: "number", nullable: true },
       packet_loss_pct: { type: "number", nullable: false },
+    },
+  },
+  [NON_PING_REVISION_ID]: {
+    test_id: "ffffffff-ffff-4fff-8fff-ffffffffffff",
+    metrics: {
+      throughput_mbps: { type: "number", nullable: false },
     },
   },
 };
@@ -121,6 +128,17 @@ Deno.test("accepts Ping with null latency when every packet is lost", async () =
   await expectResponse(response, 201, { id: RUN_ID });
 });
 
+Deno.test("accepts a valid non-Ping numeric definition", async () => {
+  const { handler } = setup();
+  const response = await handler(
+    post(body({
+      test_revision_id: NON_PING_REVISION_ID,
+      result_data: { throughput_mbps: 94.2 },
+    })),
+  );
+  await expectResponse(response, 201, { id: RUN_ID });
+});
+
 Deno.test("saves failed and timed-out runs", async () => {
   const { handler } = setup();
   await expectResponse(
@@ -177,6 +195,26 @@ Deno.test("another probe reusing a run ID gets a conflict without the stored dat
 
   const response = await handler(post(body({ probe_id: OTHER_PROBE_ID }), "other-probe-token"));
   await expectResponse(response, 409, { error: "conflict" });
+  assert.deepEqual(store.rows.get(RUN_ID), original);
+});
+
+Deno.test("existing ID precedence rejects invalid metrics and unknown revisions before conflict", async () => {
+  const { store, handler } = setup();
+  await handler(post(body()));
+  const original = structuredClone(store.rows.get(RUN_ID));
+
+  await expectResponse(
+    await handler(post(body({ result_data: { rtt_avg_ms: 18.4 } }))),
+    400,
+    { error: "invalid_request" },
+  );
+  await expectResponse(
+    await handler(
+      post(body({ test_revision_id: "00000000-0000-4000-8000-000000000000" })),
+    ),
+    422,
+    { error: "unknown_revision" },
+  );
   assert.deepEqual(store.rows.get(RUN_ID), original);
 });
 

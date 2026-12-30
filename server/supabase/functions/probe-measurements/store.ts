@@ -29,6 +29,7 @@ export interface MeasurementStore {
 }
 
 const FOREIGN_KEY_VIOLATION = "23503";
+const REVISION_FOREIGN_KEY = "measurements_test_revision_id_fkey";
 
 const MEASUREMENT_COLUMNS = [
   "id",
@@ -63,7 +64,14 @@ export function createSupabaseStore(client: SupabaseClient): MeasurementStore {
         .upsert(measurement, { onConflict: "id", ignoreDuplicates: true })
         .select("id");
       if (error) {
-        if (error.code === FOREIGN_KEY_VIOLATION) return "unknown_revision";
+        // PostgREST names the violated constraint as a quoted identifier.
+        if (
+          error.code === FOREIGN_KEY_VIOLATION &&
+          typeof error.message === "string" &&
+          error.message.includes(`"${REVISION_FOREIGN_KEY}"`)
+        ) {
+          return "unknown_revision";
+        }
         throw new Error("measurement insert failed");
       }
       return data.length > 0 ? "inserted" : "exists";

@@ -82,20 +82,22 @@ Errors are `{"error": "<code>"}`:
 Uploads the result of one script run. The body has exactly these fields: `schema_version` (1), `id` (the run UUID), `probe_id`, `test_revision_id`, `started_at`, `finished_at`, `status`, `result_code`, `result_data`, and `location`. The server sets `received_at`.
 
 - Timestamps are RFC 3339 with `Z` or an offset and at most microsecond precision. `finished_at` must not be before `started_at`, and neither may be more than 5 minutes in the future.
-- `completed` runs need `result_code` 0 and a `result_data` with exactly the revision's `definition.metrics` keys. Values are finite numbers, or `null` where the metric is `nullable` (Ping latency when every packet is lost).
-- `failed` and `timeout` runs need `result_data` `{}` and an integer or `null` `result_code`.
+- `completed` runs need `result_code` 0 and a `result_data` with exactly the revision's `definition.metrics` keys. Only numeric metric types (`"number"`) are supported: values must be finite numbers, or `null` only where that metric's `nullable` flag is `true` in the revision definition. The Ping script owns the rule for when latency is null.
+- `failed` and `timeout` runs need `result_data` `{}` and an integer or `null` `result_code`. Integers must fit PostgreSQL [`int4`](https://www.postgresql.org/docs/current/datatype-numeric.html#DATATYPE-INT) (`-2147483648` through `2147483647`).
 - `location` is `null` or `{"latitude": -90..90, "longitude": -180..180, "accuracy_m": >= 0}`; `accuracy_m` is optional.
+
+Validation runs before the write, so `400` (malformed body or invalid metrics) and `422` (unknown revision) take precedence over `409` (existing run ID).
 
 | Outcome | Status | Body |
 |---|---|---|
 | Saved | 201 | `{"id":"<run id>"}` |
 | Identical repeat; original row and `received_at` kept | 200 | `{"id":"<run id>"}` |
-| Malformed or invalid data, including metrics | 400 | `{"error":"invalid_request"}` |
+| Malformed body or invalid data, including metrics for a known revision | 400 | `{"error":"invalid_request"}` |
 | Rejected token, revoked credential, or disabled probe | 401 | `{"error":"unauthorized"}` |
 | Not `POST` | 405 | `{"error":"method_not_allowed"}` |
-| Run ID already saved with different data or by another probe | 409 | `{"error":"conflict"}` |
+| Otherwise valid authenticated submission reusing a saved run ID with different data or from another probe | 409 | `{"error":"conflict"}` |
 | Body over 64 KiB | 413 | `{"error":"payload_too_large"}` |
-| Unknown `test_revision_id` | 422 | `{"error":"unknown_revision"}` |
+| Unknown `test_revision_id` after the generic body is valid | 422 | `{"error":"unknown_revision"}` |
 | Server failure | 500 | `{"error":"internal_error"}` |
 
 ### Function tests
@@ -104,7 +106,7 @@ Install [Deno](https://docs.deno.com/runtime/getting_started/installation/) 2, t
 
 ```bash
 deno lint
-deno check probe-measurements/index.ts
+deno check probe-check-in/index.ts probe-measurements/index.ts
 deno test
 ```
 

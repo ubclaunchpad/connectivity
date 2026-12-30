@@ -55,7 +55,7 @@ Edge Functions live in `server/supabase/functions/` and use Deno 2. Run their ch
 
 ```bash
 deno lint
-deno check probe-measurements/index.ts
+deno check probe-check-in/index.ts probe-measurements/index.ts
 deno test
 ```
 
