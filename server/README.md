@@ -60,6 +60,23 @@ Future migrations should add tests for their schema changes, constraints, functi
 
 Probe-facing functions live in `server/supabase/functions/`. They authenticate with the `X-Probe-Token` header instead of a Supabase JWT, so each has `verify_jwt = false` in `config.toml` and checks the token itself with `_shared/probe-auth.ts`. Error bodies are always `{"error":"<code>"}` and never echo request data.
 
+### `POST /functions/v1/probe-check-in`
+
+`POST /functions/v1/probe-check-in` is served from `server/supabase/functions/probe-check-in/`. The probe sends `{"probe_id": "<uuid>"}` with its device token in the `X-Probe-Token` header. Platform JWT verification is off for this function (`[functions.probe-check-in]` in `config.toml`), so the function checks the token itself using `functions/_shared/probe-auth.ts`. Any other probe-facing function must reuse that helper and add its own `verify_jwt = false` block.
+
+A verified probe gets `200` with either `{"assignment": {...}}` (the revision ID plus a signed `download_path` and `sha256` for `script` and `definition`) or `{"assignment": null}`. Download paths start with `/storage/v1/` and resolve against the probe's `BACKEND_URL`; they expire after 5 minutes.
+
+Errors are `{"error": "<code>"}`:
+
+| Status | Code | Meaning |
+|---|---|---|
+| 400 | `invalid_request` | Body is not a JSON object with a UUID `probe_id`. |
+| 401 | `unauthorized` | Missing or wrong token, token for another probe, unknown probe, revoked credential, or disabled probe. Identical for all of them. |
+| 405 | `method_not_allowed` | Not a `POST`. |
+| 500 | `internal_error` | The identity check or the function itself failed. |
+| 500 | `assignment_read_failed` | The assignment or revision could not be read. |
+| 500 | `signing_failed` | The download links could not be signed. |
+
 ### `POST /functions/v1/probe-measurements`
 
 Uploads the result of one script run. The body has exactly these fields: `schema_version` (1), `id` (the run UUID), `probe_id`, `test_revision_id`, `started_at`, `finished_at`, `status`, `result_code`, `result_data`, and `location`. The server sets `received_at`.
@@ -122,6 +139,14 @@ If the frontend needs Supabase locally, copy `.env.example` to `.env.local` in `
 
 - `NEXT_PUBLIC_SUPABASE_URL` — the local API URL.
 - `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` — the local publishable (anon) key.
+- `SUPABASE_SECRET_KEY` — the local secret key used only by Next.js route handlers.
+
+The local assignment API is available from the Next.js development server at
+`GET /api/probes`, `GET /api/test-revisions`, and
+`PUT /api/probes/<probe-id>/assignment`. The PUT body is
+`{"test_revision_id":"<revision UUID>"}` to assign a revision or
+`{"test_revision_id":null}` to clear it. These routes return 404 outside
+development until dashboard authentication and authorization are implemented.
 
 ## Playwright
 
@@ -135,6 +160,14 @@ Run browser-free unit tests without installing Chromium or starting a server:
 
 ```bash
 npm run test:unit
+```
+
+Run the assignment API integration test against the seeded local Supabase
+stack after `npx supabase start`, `npx supabase db reset`, and configuring the
+frontend environment from `npx supabase status`:
+
+```bash
+npm run test:api
 ```
 
 Run the browser-based end-to-end tests after installing Chromium and building the app:

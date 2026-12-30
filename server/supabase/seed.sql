@@ -31,6 +31,29 @@ values (
     '{"test_id":"cccccccc-cccc-4ccc-8ccc-cccccccccccc","name":"Ping","metrics":{"rtt_avg_ms":{"label":"Average latency","type":"number","unit":"ms","nullable":true},"packet_loss_pct":{"label":"Packet loss","type":"number","unit":"%","nullable":false}},"map":{"default_metric":"rtt_avg_ms"}}'::jsonb
 );
 
+insert into public.test_revisions (
+    id,
+    test_id,
+    version_number,
+    source_commit_sha,
+    script_path,
+    definition_path,
+    script_sha256,
+    definition_sha256,
+    definition
+)
+values (
+    'ffffffff-ffff-4fff-8fff-ffffffffffff',
+    'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
+    2,
+    repeat('2', 40),
+    'ping/ffffffff-ffff-4fff-8fff-ffffffffffff/run.sh',
+    'ping/ffffffff-ffff-4fff-8fff-ffffffffffff/test.json',
+    repeat('2', 64),
+    repeat('3', 64),
+    '{"test_id":"cccccccc-cccc-4ccc-8ccc-cccccccccccc","name":"Ping","metrics":{"rtt_avg_ms":{"label":"Average latency","type":"number","unit":"ms","nullable":true},"packet_loss_pct":{"label":"Packet loss","type":"number","unit":"%","nullable":false}},"map":{"default_metric":"rtt_avg_ms"}}'::jsonb
+);
+
 insert into public.probes (
     id,
     name,
