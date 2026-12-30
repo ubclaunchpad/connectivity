@@ -56,10 +56,99 @@ npx supabase test db
 
 Future migrations should add tests for their schema changes, constraints, functions, and RLS policies. Keep fixtures synthetic, and wrap tests in a transaction that rolls back.
 
+## Edge Functions
+
+Probe-facing functions live in `server/supabase/functions/`. They authenticate with the `X-Probe-Token` header instead of a Supabase JWT, so each has `verify_jwt = false` in `config.toml` and checks the token itself with `_shared/probe-auth.ts`. Error bodies are always `{"error":"<code>"}` and never echo request data.
+
+### `POST /functions/v1/probe-check-in`
+
+`POST /functions/v1/probe-check-in` is served from `server/supabase/functions/probe-check-in/`. The probe sends `{"probe_id": "<uuid>"}` with its device token in the `X-Probe-Token` header. Platform JWT verification is off for this function (`[functions.probe-check-in]` in `config.toml`), so the function checks the token itself using `functions/_shared/probe-auth.ts`. Any other probe-facing function must reuse that helper and add its own `verify_jwt = false` block.
+
+A verified probe gets `200` with either `{"assignment": {...}}` (the revision ID plus a signed `download_path` and `sha256` for `script` and `definition`) or `{"assignment": null}`. Download paths start with `/storage/v1/` and resolve against the probe's `BACKEND_URL`; they expire after 5 minutes.
+
+Errors are `{"error": "<code>"}`:
+
+| Status | Code | Meaning |
+|---|---|---|
+| 400 | `invalid_request` | Body is not a JSON object with a UUID `probe_id`. |
+| 401 | `unauthorized` | Missing or wrong token, token for another probe, unknown probe, revoked credential, or disabled probe. Identical for all of them. |
+| 405 | `method_not_allowed` | Not a `POST`. |
+| 500 | `internal_error` | The identity check or the function itself failed. |
+| 500 | `assignment_read_failed` | The assignment or revision could not be read. |
+| 500 | `signing_failed` | The download links could not be signed. |
+
+### `POST /functions/v1/probe-measurements`
+
+Uploads the result of one script run. The body has exactly these fields: `schema_version` (1), `id` (the run UUID), `probe_id`, `test_revision_id`, `started_at`, `finished_at`, `status`, `result_code`, `result_data`, and `location`. The server sets `received_at`.
+
+- Timestamps are RFC 3339 with `Z` or an offset and at most microsecond precision. `finished_at` must not be before `started_at`, and neither may be more than 5 minutes in the future.
+- `completed` runs need `result_code` 0 and a `result_data` with exactly the revision's `definition.metrics` keys. Only numeric metric types (`"number"`) are supported: values must be finite numbers, or `null` only where that metric's `nullable` flag is `true` in the revision definition. The Ping script owns the rule for when latency is null.
+- `failed` and `timeout` runs need `result_data` `{}` and an integer or `null` `result_code`. Integers must fit PostgreSQL [`int4`](https://www.postgresql.org/docs/current/datatype-numeric.html#DATATYPE-INT) (`-2147483648` through `2147483647`).
+- `location` is `null` or `{"latitude": -90..90, "longitude": -180..180, "accuracy_m": >= 0}`; `accuracy_m` is optional.
+
+Validation runs before the write, so `400` (malformed body or invalid metrics) and `422` (unknown revision) take precedence over `409` (existing run ID).
+
+| Outcome | Status | Body |
+|---|---|---|
+| Saved | 201 | `{"id":"<run id>"}` |
+| Identical repeat; original row and `received_at` kept | 200 | `{"id":"<run id>"}` |
+| Malformed body or invalid data, including metrics for a known revision | 400 | `{"error":"invalid_request"}` |
+| Rejected token, revoked credential, or disabled probe | 401 | `{"error":"unauthorized"}` |
+| Not `POST` | 405 | `{"error":"method_not_allowed"}` |
+| Otherwise valid authenticated submission reusing a saved run ID with different data or from another probe | 409 | `{"error":"conflict"}` |
+| Body over 64 KiB | 413 | `{"error":"payload_too_large"}` |
+| Unknown `test_revision_id` after the generic body is valid | 422 | `{"error":"unknown_revision"}` |
+| Server failure | 500 | `{"error":"internal_error"}` |
+
+### Function tests
+
+Install [Deno](https://docs.deno.com/runtime/getting_started/installation/) 2, then run from `server/supabase/functions/`:
+
+```bash
+deno lint
+deno check probe-check-in/index.ts probe-measurements/index.ts
+deno test
+```
+
+Handler tests use a stand-in identity check and an in-memory store, so they need no running backend.
+
+### Local function check
+
+With the local backend running, serve the functions from `server/`:
+
+```bash
+npx supabase functions serve
+```
+
+Save the synthetic example as `/tmp/connectivity-measurement.json`:
+
+```json
+{"schema_version":1,"id":"11111111-1111-4111-8111-111111111111","probe_id":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","test_revision_id":"dddddddd-dddd-4ddd-8ddd-dddddddddddd","started_at":"2026-11-09T20:00:00Z","finished_at":"2026-11-09T20:00:05Z","status":"completed","result_code":0,"result_data":{"rtt_avg_ms":18.4,"packet_loss_pct":0},"location":null}
+```
+
+Then upload it with the synthetic local token:
+
+```bash
+curl -i http://127.0.0.1:54421/functions/v1/probe-measurements \
+  -H 'Content-Type: application/json' \
+  -H 'X-Probe-Token: connectivity-local-probe-token' \
+  --data-binary @/tmp/connectivity-measurement.json
+```
+
+The first upload returns `201`, and sending it again returns `200` with the same ID. `npx supabase db reset` clears saved measurements.
+
 If the frontend needs Supabase locally, copy `.env.example` to `.env.local` in `server/frontend` and use values from `npx supabase status` run in `server/`:
 
 - `NEXT_PUBLIC_SUPABASE_URL` — the local API URL.
 - `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` — the local publishable (anon) key.
+- `SUPABASE_SECRET_KEY` — the local secret key used only by Next.js route handlers.
+
+The local assignment API is available from the Next.js development server at
+`GET /api/probes`, `GET /api/test-revisions`, and
+`PUT /api/probes/<probe-id>/assignment`. The PUT body is
+`{"test_revision_id":"<revision UUID>"}` to assign a revision or
+`{"test_revision_id":null}` to clear it. These routes return 404 outside
+development until dashboard authentication and authorization are implemented.
 
 ## Playwright
 
@@ -73,6 +162,14 @@ Run browser-free unit tests without installing Chromium or starting a server:
 
 ```bash
 npm run test:unit
+```
+
+Run the assignment API integration test against the seeded local Supabase
+stack after `npx supabase start`, `npx supabase db reset`, and configuring the
+frontend environment from `npx supabase status`:
+
+```bash
+npm run test:api
 ```
 
 Run the browser-based end-to-end tests after installing Chromium and building the app:
