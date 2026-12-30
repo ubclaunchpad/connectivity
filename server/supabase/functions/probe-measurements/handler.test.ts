@@ -3,13 +3,13 @@
 
 import assert from "node:assert/strict";
 import type { ProbeIdentity } from "../_shared/probe-auth.ts";
-import {
-  createHandler,
-  type InsertOutcome,
-  MAX_BODY_BYTES,
-  type MeasurementStore,
-} from "./handler.ts";
-import type { Measurement, StoredMeasurement } from "./validate.ts";
+import { createHandler, MAX_BODY_BYTES } from "./handler.ts";
+import type {
+  InsertOutcome,
+  MeasurementStore,
+  StoredMeasurement,
+} from "./store.ts";
+import type { Measurement } from "./types.ts";
 
 const PROBE_ID = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
 const OTHER_PROBE_ID = "99999999-9999-4999-8999-999999999999";

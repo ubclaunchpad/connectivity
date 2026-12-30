@@ -2,11 +2,17 @@
 // be tested without a database. Every failure is reported as a bare `false` or
 // `null`; callers answer with a generic error code and never echo the input.
 
+import type { StoredMeasurement } from "./store.ts";
+import {
+  type JsonObject,
+  type Location,
+  type Measurement,
+  type MeasurementStatus,
+  STATUSES,
+} from "./types.ts";
+
 export const SCHEMA_VERSION = 1;
 export const MAX_CLOCK_SKEW_MS = 5 * 60 * 1000;
-
-const STATUSES = ["completed", "failed", "timeout"] as const;
-export type MeasurementStatus = (typeof STATUSES)[number];
 
 const MEASUREMENT_KEYS = [
   "schema_version",
@@ -34,27 +40,6 @@ const TIMESTAMP_PATTERN =
 
 const INT4_MIN = -2147483648;
 const INT4_MAX = 2147483647;
-
-export type JsonObject = Record<string, unknown>;
-
-export interface Location {
-  latitude: number;
-  longitude: number;
-  accuracy_m?: number;
-}
-
-export interface Measurement {
-  schema_version: number;
-  id: string;
-  probe_id: string;
-  test_revision_id: string;
-  started_at: string;
-  finished_at: string;
-  status: MeasurementStatus;
-  result_code: number | null;
-  result_data: JsonObject;
-  location: Location | null;
-}
 
 export function isPlainObject(value: unknown): value is JsonObject {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -230,19 +215,6 @@ export function canonicalJson(value: unknown): string {
     return `{${entries.join(",")}}`;
   }
   return JSON.stringify(value);
-}
-
-export interface StoredMeasurement {
-  id: string;
-  schema_version: number;
-  probe_id: string;
-  test_revision_id: string;
-  started_at: string;
-  finished_at: string;
-  status: string;
-  result_code: number | null;
-  result_data: unknown;
-  location: unknown;
 }
 
 /** True when a stored row holds exactly the values of a submitted measurement. */

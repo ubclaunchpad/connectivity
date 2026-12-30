@@ -9,25 +9,14 @@
 
 import { errorResponse, jsonResponse } from "../_shared/http.ts";
 import { PROBE_TOKEN_HEADER, type ProbeIdentity } from "../_shared/probe-auth.ts";
+import type { MeasurementStore } from "./store.ts";
 import {
-  type Measurement,
   metricsMatchDefinition,
   parseMeasurement,
   sameMeasurement,
-  type StoredMeasurement,
 } from "./validate.ts";
 
 export const MAX_BODY_BYTES = 64 * 1024;
-
-export type InsertOutcome = "inserted" | "exists" | "unknown_revision";
-
-export interface MeasurementStore {
-  /** The revision's definition, or null if no such revision exists. */
-  getRevisionDefinition(revisionId: string): Promise<{ definition: unknown } | null>;
-  /** Inserts the row unless its ID already exists. Never updates a row. */
-  insertIfAbsent(measurement: Measurement): Promise<InsertOutcome>;
-  getMeasurement(id: string): Promise<StoredMeasurement | null>;
-}
 
 export interface HandlerDeps {
   /** Resolves to null for rejected credentials; throws if the check cannot run. */

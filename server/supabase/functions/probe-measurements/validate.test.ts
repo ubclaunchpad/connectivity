@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
+import type { StoredMeasurement } from "./store.ts";
 import {
   metricsMatchDefinition,
   parseMeasurement,
   sameMeasurement,
-  type StoredMeasurement,
   timestampToMicros,
 } from "./validate.ts";
 
